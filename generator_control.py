@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import struct
+import fcntl
 import subprocess
 import sys
 import threading
@@ -925,6 +926,7 @@ class GeneratorController():
 
 
 
+
 class CAN_Monitor:
 
     CAN_RAW = 1
@@ -935,42 +937,126 @@ class CAN_Monitor:
     CAN_EFF_FLAG = 0x80000000
     CAN_RTR_FLAG = 0x40000000
 
-    def __init__(self, interface, can_ids):
-        print(f"using {interface}")
+    IFF_UP = 0x1
+    SIOCGIFFLAGS = 0x8913
+
+    def __init__(self, interface, can_ids, retry_interval=2):
 
         self.interface = interface
         self.can_ids = list(can_ids)
+        self.retry_interval = retry_interval
 
         self.latest = {}
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
 
-        self.sock = socket.socket(
-            socket.AF_CAN,
-            socket.SOCK_RAW,
-            self.CAN_RAW
-        )
+        self.sock = None
+        self.thread = None
 
-        # Create one filter for each standard CAN data ID
-        filters = b""
+        interfaces = [name for _, name in socket.if_nameindex()]
 
-        for can_id in self.can_ids:
-            filters += struct.pack(
-                "=II",
-                can_id,
-                self.CAN_SFF_MASK | self.CAN_EFF_FLAG | self.CAN_RTR_FLAG
+        print(f"CAN Monitor : using {interface}")
+        print("CAN Monitor : Starting")
+        print(f"CAN Monitor : Available interfaces : {interfaces}")
+
+    def _interface_is_up(self):
+
+        check_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        try:
+            result = fcntl.ioctl(
+                check_sock.fileno(),
+                self.SIOCGIFFLAGS,
+                struct.pack("256s", self.interface.encode()[:15])
             )
 
-        self.sock.setsockopt(
-            self.SOL_CAN_RAW,
-            self.CAN_RAW_FILTER,
-            filters
-        )
+            flags = struct.unpack("=H", result[16:18])[0]
 
-        self.sock.bind((self.interface,))
-        self.sock.settimeout(0.1)
+            return bool(flags & self.IFF_UP)
 
-        self.thread = None
+        except OSError:
+            return False
+
+        finally:
+            check_sock.close()
+
+    def _print_interface_specs(self):
+
+        try:
+            result = subprocess.run(
+                ["ip", "-details", "link", "show", "dev", self.interface],
+                capture_output=True,
+                text=True,
+                timeout=2
+            )
+
+            if result.returncode == 0:
+                print("CAN Monitor : Interface specifications:")
+                print(result.stdout.rstrip())
+            else:
+                print(
+                    f"WARNING: Unable to retrieve CAN specifications "
+                    f"for {self.interface}: {result.stderr.strip()}"
+                )
+
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"WARNING: Unable to retrieve CAN specifications: {e}")
+
+    def _connect(self):
+
+        if not self._interface_is_up():
+            print(f"WARNING: CAN interface {self.interface} is not UP")
+            return False
+
+        self._print_interface_specs()
+
+        sock = None
+
+        try:
+            sock = socket.socket(
+                socket.AF_CAN,
+                socket.SOCK_RAW,
+                self.CAN_RAW
+            )
+
+            # Create one filter for each standard CAN data ID
+            filters = b""
+
+            for can_id in self.can_ids:
+                filters += struct.pack(
+                    "=II",
+                    can_id,
+                    self.CAN_SFF_MASK |
+                    self.CAN_EFF_FLAG |
+                    self.CAN_RTR_FLAG
+                )
+
+            sock.setsockopt(
+                self.SOL_CAN_RAW,
+                self.CAN_RAW_FILTER,
+                filters
+            )
+
+            sock.bind((self.interface,))
+            sock.settimeout(0.1)
+
+            self.sock = sock
+
+            print(f"CAN Monitor : Connected to {self.interface}")
+
+            return True
+
+        except OSError as e:
+
+            if sock is not None:
+                sock.close()
+
+            print(
+                f"WARNING: Unable to connect to CAN interface "
+                f"{self.interface}: {e}"
+            )
+
+            return False
 
     def start(self):
 
@@ -990,12 +1076,30 @@ class CAN_Monitor:
 
         while not self.stop_event.is_set():
 
+            # Connect or reconnect if necessary
+            if self.sock is None:
+
+                if not self._connect():
+                    self.stop_event.wait(self.retry_interval)
+                    continue
+
             try:
                 frame = self.sock.recv(16)
+
             except socket.timeout:
                 continue
-            except OSError:
-                break
+
+            except OSError as e:
+
+                print(
+                    f"WARNING: CAN connection lost on "
+                    f"{self.interface}: {e}"
+                )
+
+                self.sock.close()
+                self.sock = None
+
+                continue
 
             can_id, length = struct.unpack("=IB", frame[:5])
 
@@ -1013,6 +1117,11 @@ class CAN_Monitor:
                     "length": length
                 }
 
+        # Close socket when stopping
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
     def get_latest(self, can_id):
 
         with self.lock:
@@ -1023,20 +1132,26 @@ class CAN_Monitor:
 
             result = value.copy()
 
-        result["age_ms"] = (monotonic() - result["timestamp"]) * 1000
+        result["age_ms"] = (
+            monotonic() - result["timestamp"]
+        ) * 1000
 
         return result
 
-
     def stop(self, timeout=1):
+
         print("Stopping CAN Monitor")
+
         self.stop_event.set()
 
         if self.thread is not None:
             print("Waiting for thread to stop")
             self.thread.join(timeout)
 
-        self.sock.close()
+            if self.thread.is_alive():
+                print("WARNING: CAN Monitor thread did not stop")
+                return
+
         print("CAN Socket closed")
 
 
